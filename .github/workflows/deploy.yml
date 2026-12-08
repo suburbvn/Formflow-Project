@@ -2,10 +2,12 @@
 name: FormFlow CI/CD Pipeline
 
 on:
-  push:
-    branches:
-      - main
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Application release version (e.g. v1.0.1)"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -31,9 +33,27 @@ jobs:
       - name: Checkout source code
         uses: actions/checkout@v4
 
+      
       - name: Generate release version
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
         run: |
-          echo "APP_VERSION=sha-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_ENV"
+          set -euo pipefail
+
+          if [[ "$GITHUB_REF" != "refs/heads/main" ]]; then
+            echo "Production releases must run from main."
+            exit 1
+          fi
+
+          if [[ ! "$RELEASE_VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Invalid version. Use a format like v1.0.1"
+            exit 1
+          fi
+
+          echo "APP_VERSION=$RELEASE_VERSION" >> "$GITHUB_ENV"
+          echo "Release version: $RELEASE_VERSION"
+          echo "Source commit: $GITHUB_SHA"
+
 
       - name: Validate deployment scripts
         run: |
@@ -49,6 +69,25 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
+
+      - name: Check for existing release images
+        run: |
+          set -euo pipefail
+
+          for IMAGE in "$FRONTEND_IMAGE" "$BACKEND_IMAGE"; do
+            if OUTPUT=$(docker buildx imagetools inspect "$IMAGE:$APP_VERSION" 2>&1); then
+              echo "Release already exists: $IMAGE:$APP_VERSION"
+              echo "Choose a new version number."
+              exit 1
+            elif echo "$OUTPUT" | grep -Eiq 'manifest unknown|not found|no such manifest'; then
+              echo "Release tag is available: $IMAGE:$APP_VERSION"
+            else
+              echo "Unable to verify release tag availability."
+              exit 1
+            fi
+          done
+
+
       - name: Build and push frontend image
         uses: docker/build-push-action@v6
         with:
@@ -56,6 +95,10 @@ jobs:
           push: true
           platforms: linux/amd64
           tags: ${{ env.FRONTEND_IMAGE }}:${{ env.APP_VERSION }}
+          labels: |
+            org.opencontainers.image.version=${{ env.APP_VERSION }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
 
       - name: Build and push backend image
         uses: docker/build-push-action@v6
@@ -64,6 +107,10 @@ jobs:
           push: true
           platforms: linux/amd64
           tags: ${{ env.BACKEND_IMAGE }}:${{ env.APP_VERSION }}
+          labels: |
+            org.opencontainers.image.version=${{ env.APP_VERSION }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
 
       - name: Authenticate with Azure
         uses: azure/login@v2

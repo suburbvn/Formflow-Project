@@ -3,3 +3,15 @@ __pycache__/
 *.pyc
 *.db
 .venv/
+
+.env.*
+!.env.example
+
+*.pem
+*.key
+
+formflow_key
+formflow_cicd
+
+.previous-version
+deployment-history.log

@@ -95,7 +95,6 @@ jobs:
             --direction Inbound \
             --output none
 
-      -
       - name: Configure SSH authentication
         env:
           SSH_PRIVATE_KEY: ${{ secrets.VM_SSH_KEY }}

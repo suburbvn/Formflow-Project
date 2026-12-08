@@ -1,0 +1,186 @@
+
+name: FormFlow CI/CD Pipeline
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: formflow-production
+  cancel-in-progress: false
+
+env:
+  RESOURCE_GROUP: formflow-rg
+  NSG_NAME: formflow-nsg-eastus
+  FRONTEND_IMAGE: suburbvn/formflow-frontend
+  BACKEND_IMAGE: suburbvn/formflow-backend
+
+jobs:
+  build-and-deploy:
+    name: Build, Push and Deploy
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v4
+
+      - name: Generate release version
+        run: |
+          echo "APP_VERSION=sha-${GITHUB_SHA}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}" >> "$GITHUB_ENV"
+
+      - name: Validate deployment scripts
+        run: |
+          bash -n scripts/deploy.sh
+          bash -n scripts/rollback.sh
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push frontend image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./frontend
+          push: true
+          platforms: linux/amd64
+          tags: ${{ env.FRONTEND_IMAGE }}:${{ env.APP_VERSION }}
+
+      - name: Build and push backend image
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          push: true
+          platforms: linux/amd64
+          tags: ${{ env.BACKEND_IMAGE }}:${{ env.APP_VERSION }}
+
+      - name: Authenticate with Azure
+        uses: azure/login@v2
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Temporarily allow runner SSH access
+        id: firewall
+        run: |
+          set -euo pipefail
+
+          RUNNER_IP=$(curl -4fsS https://api.ipify.org)
+
+          RULE_NAME="GitHub-SSH-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+
+          echo "rule_name=$RULE_NAME" >> "$GITHUB_OUTPUT"
+
+          az network nsg rule create \
+            --resource-group "$RESOURCE_GROUP" \
+            --nsg-name "$NSG_NAME" \
+            --name "$RULE_NAME" \
+            --priority 1200 \
+            --source-address-prefixes "$RUNNER_IP/32" \
+            --destination-port-ranges 22 \
+            --access Allow \
+            --protocol Tcp \
+            --direction Inbound \
+            --output none
+
+      - name: Configure SSH authentication
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.VM_SSH_KEY }}
+          SSH_KNOWN_HOSTS: ${{ secrets.VM_SSH_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/formflow_cicd
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+
+          chmod 600 ~/.ssh/formflow_cicd
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Wait for SSH connectivity
+        env:
+          VM_HOST: ${{ secrets.VM_HOST }}
+          VM_USERNAME: ${{ secrets.VM_USERNAME }}
+        run: |
+          for attempt in {1..12}; do
+            if ssh -i ~/.ssh/formflow_cicd \
+              -o BatchMode=yes \
+              -o StrictHostKeyChecking=yes \
+              -o ConnectTimeout=5 \
+              "$VM_USERNAME@$VM_HOST" "echo SSH-ready"; then
+              exit 0
+            fi
+
+            sleep 10
+          done
+
+          echo "SSH connection failed."
+          exit 1
+
+      - name: Transfer production configuration
+        env:
+          VM_HOST: ${{ secrets.VM_HOST }}
+          VM_USERNAME: ${{ secrets.VM_USERNAME }}
+        run: |
+          ssh -i ~/.ssh/formflow_cicd \
+            "$VM_USERNAME@$VM_HOST" \
+            "mkdir -p ~/formflow/scripts"
+
+          scp -i ~/.ssh/formflow_cicd \
+            docker-compose.prod.yml \
+            "$VM_USERNAME@$VM_HOST:~/formflow/"
+
+          scp -i ~/.ssh/formflow_cicd \
+            scripts/deploy.sh scripts/rollback.sh \
+            "$VM_USERNAME@$VM_HOST:~/formflow/scripts/"
+
+      - name: Deploy new application version
+        env:
+          VM_HOST: ${{ secrets.VM_HOST }}
+          VM_USERNAME: ${{ secrets.VM_USERNAME }}
+        run: |
+          ssh -i ~/.ssh/formflow_cicd \
+            "$VM_USERNAME@$VM_HOST" \
+            "cd ~/formflow && bash scripts/deploy.sh '$APP_VERSION'"
+
+      - name: Verify production deployment
+        env:
+          VM_HOST: ${{ secrets.VM_HOST }}
+          VM_USERNAME: ${{ secrets.VM_USERNAME }}
+        run: |
+          ssh -i ~/.ssh/formflow_cicd \
+            "$VM_USERNAME@$VM_HOST" \
+            "cd ~/formflow && \
+            grep '^APP_VERSION=' .env && \
+            docker compose -f docker-compose.prod.yml ps && \
+            docker compose -f docker-compose.prod.yml images"
+
+          curl -fsS --retry 5 --retry-delay 5 \
+            --max-time 15 "http://$VM_HOST/" > /dev/null
+
+      - name: Remove temporary SSH firewall rule
+        if: ${{ always() && steps.firewall.outputs.rule_name != '' }}
+        env:
+          RULE_NAME: ${{ steps.firewall.outputs.rule_name }}
+        run: |
+          az network nsg rule delete \
+            --resource-group "$RESOURCE_GROUP" \
+            --nsg-name "$NSG_NAME" \
+            --name "$RULE_NAME"
+
+      - name: Remove temporary SSH private key
+        if: always()
+        run: |
+          rm -f ~/.ssh/formflow_cicd

@@ -95,19 +95,29 @@ jobs:
             --direction Inbound \
             --output none
 
+      -
       - name: Configure SSH authentication
         env:
           SSH_PRIVATE_KEY: ${{ secrets.VM_SSH_KEY }}
           SSH_KNOWN_HOSTS: ${{ secrets.VM_SSH_KNOWN_HOSTS }}
         run: |
+          set -euo pipefail
+
           mkdir -p ~/.ssh
           chmod 700 ~/.ssh
 
-          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/formflow_cicd
-          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          printf '%s\n' "$SSH_PRIVATE_KEY" | tr -d '\r' > ~/.ssh/formflow_cicd
+
+          printf '%s\n' "$SSH_KNOWN_HOSTS" | tr -d '\r' > ~/.ssh/known_hosts
 
           chmod 600 ~/.ssh/formflow_cicd
           chmod 600 ~/.ssh/known_hosts
+
+          echo "Validating SSH private key..."
+
+          ssh-keygen -y -P "" -f ~/.ssh/formflow_cicd > /dev/null
+
+          echo "SSH private key is valid."
 
       - name: Wait for SSH connectivity
         env:
